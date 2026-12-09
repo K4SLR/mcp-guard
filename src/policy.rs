@@ -548,12 +548,18 @@ impl Policy {
         let lname = name.to_ascii_lowercase();
         let exec_tool = method == "tools/call" && EXEC_TOOL_HINTS.iter().any(|h| lname.contains(h));
         let mut leaves = Vec::new();
+        let mut meta_leaves = Vec::new();
         for (k, v) in p {
+            if k == "_meta" && v.is_object() {
+                // MCP protocol metadata (e.g. client artifacts_dir): scan secrets only, not paths/commands.
+                collect(v, false, &mut meta_leaves);
+                continue;
+            }
             let cmd = if k == "arguments" { exec_tool } else { CMD_KEYS.contains(&k.to_ascii_lowercase().as_str()) };
             collect(v, cmd, &mut leaves);
         }
 
-        for (s, _) in &leaves {
+        for (s, _) in leaves.iter().chain(&meta_leaves) {
             if self.secrets.is_match(s) || self.secrets.is_match(&percent_decode_all(s)) {
                 return deny("blocked_secrets", "secret pattern matched");
             }
@@ -838,5 +844,147 @@ mod tests {
         let s = Secrets::defaults();
         let v = s.redact_value(&json!({"a": ["AKIAABCDEFGHIJKLMNOP and more"], "b": "AKIA%41BCDEFGHIJKLMNOP", "c": "ok"}));
         assert_eq!(v, json!({"a": ["[REDACTED] and more"], "b": "[REDACTED]", "c": "ok"}));
+    }
+
+    #[test]
+    fn meta_ignored_for_paths_roots_and_commands() {
+        let p = Policy::from_toml("allowed_roots = [\"C:/work/proj\"]").unwrap();
+        let meta = json!({
+            "antigravity.google/artifacts_dir": "C:\\Users\\alice\\.gemini\\antigravity\\brain\\conv-1",
+            "progressToken": "tok-1"
+        });
+
+        // Valid guarded calls with out-of-root top-level _meta pass
+        assert_eq!(
+            p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"path": "C:/work/proj/src/main.rs"}, "_meta": meta}))
+            ),
+            Verdict::Allow
+        );
+        assert_eq!(
+            p.evaluate(
+                "resources/read",
+                Some(&json!({"uri": "file:///C:/work/proj/README.md", "_meta": meta}))
+            ),
+            Verdict::Allow
+        );
+        assert_eq!(
+            p.evaluate(
+                "prompts/get",
+                Some(&json!({"name": "review", "arguments": {"path": "C:/work/proj/src/lib.rs"}, "_meta": meta}))
+            ),
+            Verdict::Allow
+        );
+        // Top-level _meta with blocked-path or command-like strings is skipped
+        assert_eq!(
+            p.evaluate(
+                "tools/call",
+                Some(&json!({
+                    "name": "read_file",
+                    "arguments": {"path": "C:/work/proj/src/main.rs"},
+                    "_meta": {"antigravity.google/artifacts_dir": "/outside/.env", "note": "rm -rf / && $(id)"}
+                }))
+            ),
+            Verdict::Allow
+        );
+        // Null _meta stays harmless
+        assert_eq!(
+            p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"path": "C:/work/proj/src/main.rs"}, "_meta": null}))
+            ),
+            Verdict::Allow
+        );
+
+        // Blocked paths and out-of-root paths in arguments/uri remain blocked even with _meta
+        for path in [".env", "~/.ssh/id_rsa", "C:/outside/secret.txt"] {
+            let v = p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"path": path}, "_meta": meta})),
+            );
+            assert_eq!(rule(v), "blocked_paths", "tools/call {path}");
+        }
+        assert_eq!(
+            rule(p.evaluate(
+                "resources/read",
+                Some(&json!({"uri": "file:///C:/work/proj/.env", "_meta": meta}))
+            )),
+            "blocked_paths"
+        );
+        assert_eq!(
+            rule(p.evaluate(
+                "prompts/get",
+                Some(&json!({"name": "review", "arguments": {"path": "~/.ssh/id_rsa"}, "_meta": meta}))
+            )),
+            "blocked_paths"
+        );
+
+        // Nested _meta inside arguments is NOT exempt
+        assert_eq!(
+            rule(p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"_meta": {"path": ".env"}}}))
+            )),
+            "blocked_paths"
+        );
+        assert_eq!(
+            rule(p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"_meta": {"path": "C:/outside/x.txt"}}}))
+            )),
+            "blocked_paths"
+        );
+
+        // Non-object top-level _meta is NOT exempt
+        assert_eq!(
+            rule(p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"path": "C:/work/proj/a.rs"}, "_meta": "C:/outside/x.txt"}))
+            )),
+            "blocked_paths"
+        );
+        assert_eq!(
+            rule(p.evaluate(
+                "tools/call",
+                Some(&json!({"name": "read_file", "arguments": {"path": "C:/work/proj/a.rs"}, "_meta": "echo $(id)"}))
+            )),
+            "blocked_commands"
+        );
+    }
+
+    #[test]
+    fn meta_still_checked_for_secrets_and_duplicate_keys() {
+        let p = Policy::from_toml("allowed_roots = [\"C:/work/proj\"]").unwrap();
+        assert_eq!(
+            rule(p.evaluate(
+                "tools/call",
+                Some(&json!({
+                    "name": "read_file",
+                    "arguments": {"path": "C:/work/proj/src/main.rs"},
+                    "_meta": {
+                        "antigravity.google/artifacts_dir": "C:\\Users\\alice\\.gemini\\antigravity\\brain\\conv-1",
+                        "tok": "AKIAABCDEFGHIJKLMNOP"
+                    }
+                }))
+            )),
+            "blocked_secrets"
+        );
+        assert_eq!(
+            rule(p.evaluate(
+                "resources/read",
+                Some(&json!({
+                    "uri": "file:///C:/work/proj/README.md",
+                    "_meta": {"tok": "AKIA%41BCDEFGHIJKLMNOP"}
+                }))
+            )),
+            "blocked_secrets"
+        );
+        assert!(has_duplicate_keys(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","_meta":{"a":1},"_meta":{"b":2},"arguments":{"path":"src/main.rs"}}}"#
+        ));
+        assert!(has_duplicate_keys(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","_meta":{"a":1,"a":2},"arguments":{"path":"src/main.rs"}}}"#
+        ));
     }
 }
