@@ -1,0 +1,28 @@
+# mcp-guard policy. Pass with: --policy policy.example.toml
+# Every key is optional. The built-in hardened defaults always apply and cannot be removed:
+#   blocked paths  **/.env, **/.env.*, ~/.ssh/**, **/*.pem, **/*.key
+#   secrets        AWS/GitHub/Slack/Google keys, JWTs, private keys, "password=...", ...
+#   commands       rm -rf, Remove-Item -Recurse -Force, curl|sh, iex, powershell -enc, $(...), `...`
+# An unreadable or invalid policy file fails closed: tools/call, resources/read and
+# prompts/get are blocked until it is fixed.
+
+# Extra glob patterns for blocked paths (case-insensitive, ~ and $HOME expand).
+blocked_paths = ["**/.git/config", "**/id_rsa*", "**/*.pfx"]
+
+# If set, every absolute or path-like argument must stay inside one of these roots.
+# Relative paths resolve against mcp-guard's working directory, so launch it from the project.
+allowed_roots = ["."]
+
+# Extra regexes for secrets (blocked in requests, redacted in the audit log).
+blocked_secrets = ["corp-[0-9]{4,}"]
+
+# Extra regexes for commands. They are checked in command-typed arguments
+# (keys like command/cmd/script/args, and tools named like exec/shell/bash).
+blocked_commands = ["\\bgit\\s+push\\s+.*--force"]
+
+# Circuit breaker, tracked per session.
+[breaker]
+window_secs = 60        # sliding window for the identical-call check
+max_identical = 5       # same tools/call (name + args) more than this inside the window trips it
+max_requests = 10000    # per session
+max_tokens = 2000000    # estimated as ceil(bytes / 4) of request params

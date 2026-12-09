@@ -1,3 +1,4 @@
+pub mod http;
 pub mod stdio;
 
 use std::path::Path;
@@ -21,7 +22,7 @@ pub enum GuardAction {
 #[derive(Debug, Default)]
 pub struct GuardPipeline {
     /// `Err` = policy file was configured but unusable: guarded methods fail closed.
-    policy: Option<Result<Policy, String>>,
+    policy: Option<Arc<Result<Policy, String>>>,
     breaker: Option<Mutex<Breaker>>,
     audit: Option<AuditSink>,
     allow_env: Vec<String>,
@@ -32,18 +33,46 @@ impl GuardPipeline {
         Self::default()
     }
 
+    /// Pass-through: no policy, no breaker. Only for `--no-policy` and tests.
+    pub fn passthrough() -> Self {
+        Self::default()
+    }
+
+    /// Built-in hardened policy and default breaker.
+    pub fn hardened() -> Self {
+        Self::new().with_policy(Policy::default_hardened())
+    }
+
+    pub fn with_policy(mut self, p: Policy) -> Self {
+        self.breaker = Some(Mutex::new(Breaker::new(p.breaker.clone())));
+        self.policy = Some(Arc::new(Ok(p)));
+        self
+    }
+
     pub fn with_policy_file(mut self, path: &Path) -> Self {
         match Policy::load(path) {
-            Ok(p) => {
-                self.breaker = Some(Mutex::new(Breaker::new(p.breaker.clone())));
-                self.policy = Some(Ok(p));
-            }
+            Ok(p) => return self.with_policy(p),
             Err(err) => {
                 tracing::error!(%err, "policy unusable; guarded methods will be blocked");
-                self.policy = Some(Err(err));
+                self.breaker = None;
+                self.policy = Some(Arc::new(Err(err)));
             }
         }
         self
+    }
+
+    /// Same policy and audit sink, fresh breaker state (one per HTTP session).
+    pub fn fork_session(&self) -> Self {
+        let breaker = match self.policy.as_deref() {
+            Some(Ok(p)) => Some(Mutex::new(Breaker::new(p.breaker.clone()))),
+            _ => None,
+        };
+        Self {
+            policy: self.policy.clone(),
+            breaker,
+            audit: self.audit.clone(),
+            allow_env: self.allow_env.clone(),
+        }
     }
 
     pub fn with_audit(mut self, sink: AuditSink) -> Self {
@@ -61,7 +90,7 @@ impl GuardPipeline {
     }
 
     pub fn secrets(&self) -> Arc<Secrets> {
-        match &self.policy {
+        match self.policy.as_deref() {
             Some(Ok(p)) => p.secrets(),
             _ => Arc::new(Secrets::defaults()),
         }
@@ -122,7 +151,7 @@ impl GuardPipeline {
             .and_then(Value::as_str)
             .filter(|_| method == "tools/call");
 
-        if guarded && let Some(policy) = &self.policy {
+        if guarded && let Some(policy) = self.policy.as_deref() {
             let verdict = match policy {
                 Ok(p) => p.evaluate(method, params),
                 Err(e) => Verdict::Deny {

@@ -1,15 +1,19 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Sender, channel, error::TrySendError};
 
 use crate::policy::Secrets;
 
-const MAX_PARAMS_BYTES: usize = 8 * 1024;
+pub const CHANNEL_CAPACITY: usize = 4096;
+/// Cap on every free-form string stored per event (payload summary, reason, tool, method).
+const MAX_PAYLOAD_BYTES: usize = 1024;
+const TRUNCATED: &str = "...[truncated]";
 
 #[derive(Debug)]
 pub struct AuditEvent {
@@ -38,15 +42,30 @@ struct Row {
 /// Cloneable producer. Redacts secrets *before* they enter the channel.
 #[derive(Debug, Clone)]
 pub struct AuditSink {
-    tx: UnboundedSender<Row>,
+    tx: Sender<Row>,
     secrets: Arc<Secrets>,
     session: Arc<str>,
+    dropped: Arc<AtomicU64>,
 }
 
 /// Owns the writer thread. Drop every `AuditSink`, then `finish()` to flush.
 #[derive(Debug)]
 pub struct AuditLogger {
     join: JoinHandle<()>,
+    dropped: Arc<AtomicU64>,
+}
+
+/// Cut to at most `MAX_PAYLOAD_BYTES` (marker included) on a char boundary.
+fn clip(mut s: String) -> String {
+    if s.len() > MAX_PAYLOAD_BYTES {
+        let mut end = MAX_PAYLOAD_BYTES - TRUNCATED.len();
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str(TRUNCATED);
+    }
+    s
 }
 
 fn now_ms() -> i64 {
@@ -56,6 +75,14 @@ fn now_ms() -> i64 {
 }
 
 pub fn open(path: &Path, secrets: Arc<Secrets>) -> rusqlite::Result<(AuditLogger, AuditSink)> {
+    open_with_capacity(path, secrets, CHANNEL_CAPACITY)
+}
+
+fn open_with_capacity(
+    path: &Path,
+    secrets: Arc<Secrets>,
+    capacity: usize,
+) -> rusqlite::Result<(AuditLogger, AuditSink)> {
     let conn = Connection::open(path)?;
     let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -69,8 +96,8 @@ pub fn open(path: &Path, secrets: Arc<Secrets>) -> rusqlite::Result<(AuditLogger
            rule TEXT, code INTEGER, reason TEXT, params TEXT);",
     )?;
 
-    // shortcut: unbounded queue so the proxy never blocks or drops events; bound it if floods matter.
-    let (tx, mut rx) = unbounded_channel::<Row>();
+    // Bounded queue: a flood drops events (counted) instead of growing memory.
+    let (tx, mut rx) = channel::<Row>(capacity);
     let join = std::thread::Builder::new()
         .name("audit-writer".into())
         .spawn(move || {
@@ -92,51 +119,63 @@ pub fn open(path: &Path, secrets: Arc<Secrets>) -> rusqlite::Result<(AuditLogger
         })
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
 
+    let dropped = Arc::new(AtomicU64::new(0));
     let session: Arc<str> = format!("{}-{}", now_ms(), std::process::id()).into();
     Ok((
-        AuditLogger { join },
+        AuditLogger {
+            join,
+            dropped: Arc::clone(&dropped),
+        },
         AuditSink {
             tx,
             secrets,
             session,
+            dropped,
         },
     ))
 }
 
 impl AuditSink {
     pub fn record(&self, ev: AuditEvent) {
-        let params = ev.params.map(|p| {
-            let mut s = self.secrets.redact_value(&p).to_string();
-            if s.len() > MAX_PARAMS_BYTES {
-                let mut end = MAX_PARAMS_BYTES;
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                s.truncate(end);
-                s.push_str("...[truncated]");
-            }
-            s
-        });
+        let params = ev.params.map(|p| clip(self.secrets.redact_value(&p).to_string()));
         let row = Row {
             ts_ms: now_ms(),
             session: Arc::clone(&self.session),
-            method: ev.method,
-            tool: ev.tool,
+            method: clip(ev.method),
+            tool: ev.tool.map(clip),
             decision: ev.decision,
             rule: ev.rule,
             code: ev.code,
-            reason: ev.reason.map(|r| self.secrets.redact(&r)),
+            reason: ev.reason.map(|r| clip(self.secrets.redact(&r))),
             params,
         };
-        if self.tx.send(row).is_err() {
-            tracing::error!("audit writer is gone; event lost");
+        match self.tx.try_send(row) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::error!("audit queue full; dropping events");
+                }
+            }
+            Err(TrySendError::Closed(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                tracing::error!("audit writer is gone; event lost");
+            }
         }
+    }
+
+    /// Events lost to a full queue or a dead writer.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 impl AuditLogger {
     pub fn finish(self) {
         if self.join.join().is_err() {
             tracing::error!("audit writer thread panicked");
+        }
+        let n = self.dropped.load(Ordering::Relaxed);
+        if n > 0 {
+            tracing::warn!(dropped = n, "audit events were dropped");
         }
     }
 }
@@ -150,6 +189,49 @@ mod tests {
         let p = std::env::temp_dir().join(format!("mcp-guard-{tag}-{}-{}.db", std::process::id(), now_ms()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    fn ev(params: Option<Value>) -> AuditEvent {
+        AuditEvent {
+            method: "tools/call".into(),
+            tool: Some("t".into()),
+            decision: "allow",
+            rule: None,
+            code: None,
+            reason: None,
+            params,
+        }
+    }
+
+    #[test]
+    fn full_queue_drops_and_counts() {
+        let (tx, mut rx) = channel::<Row>(2);
+        let sink = AuditSink {
+            tx,
+            secrets: Arc::new(Secrets::defaults()),
+            session: "s".into(),
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        for _ in 0..5 {
+            sink.record(ev(None));
+        }
+        assert_eq!(sink.dropped_events(), 3);
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok() && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn payload_is_clipped_to_1024_bytes() {
+        let (tx, mut rx) = channel::<Row>(2);
+        let sink = AuditSink {
+            tx,
+            secrets: Arc::new(Secrets::defaults()),
+            session: "s".into(),
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        sink.record(ev(Some(json!({"a": "\u{e9}".repeat(5000)}))));
+        let row = rx.try_recv().unwrap();
+        let p = row.params.unwrap();
+        assert!(p.len() <= 1024 && p.ends_with("...[truncated]"), "{}", p.len());
     }
 
     #[test]
