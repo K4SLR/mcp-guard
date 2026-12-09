@@ -414,3 +414,114 @@ async fn malformed_client_json_returns_parse_error_and_continues() {
         json!({"jsonrpc":"2.0","id":7,"result":{"pong":true}})
     );
 }
+
+async fn run_guard(guard_args: &[&str], envs: &[(&str, &str)], input: &str) -> Vec<Value> {
+    let mock = mock_server_bin().to_string_lossy().into_owned();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-guard"));
+    cmd.arg("stdio").args(guard_args).arg("--").arg(&mock);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-guard binary");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).await.unwrap();
+    stdin.shutdown().await.unwrap();
+    drop(stdin);
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("mcp-guard timed out")
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn tmp_file(name: &str) -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
+    }
+    p
+}
+
+fn by_id(resps: &[Value], id: i64) -> &Value {
+    resps.iter().find(|r| r["id"] == json!(id)).unwrap_or_else(|| panic!("no response id {id}"))
+}
+
+fn call_line(id: i64, name: &str, args: Value) -> String {
+    format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}))
+}
+
+#[tokio::test]
+async fn guard_policy_breaker_and_audit_end_to_end() {
+    let policy = tmp_file("e2e_policy.toml");
+    let db = tmp_file("e2e_audit.db");
+    std::fs::write(&policy, "[breaker]\nmax_identical = 2\n").unwrap();
+
+    let mut input = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+    input += &call_line(2, "read_file", json!({"path": "%2e%2e/.env"}));
+    input += &call_line(3, "read_file", json!({"path": "src/a.rs"}));
+    input += &call_line(4, "write", json!({"text": "key AKIAABCDEFGHIJKLMNOP"}));
+    input += "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",\"arguments\":{\"p\":\"a\",\"p\":\"b\"}}}\n";
+    for id in 6..=8 {
+        input += &call_line(id, "loop", json!({}));
+    }
+
+    let r = run_guard(
+        &["--policy", policy.to_str().unwrap(), "--audit-db", db.to_str().unwrap()],
+        &[],
+        &input,
+    )
+    .await;
+
+    assert_eq!(by_id(&r, 1)["result"]["pong"], json!(true));
+    for id in [2, 4, 5] {
+        assert_eq!(by_id(&r, id)["error"]["code"], json!(-32001), "id {id}");
+    }
+    for id in [3, 6, 7] {
+        assert_eq!(by_id(&r, id)["error"]["code"], json!(-32601), "id {id} must reach server");
+    }
+    assert_eq!(by_id(&r, 8)["error"]["code"], json!(-32002));
+
+    // audit flushed on shutdown, secrets redacted
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let blocks: i64 = conn
+        .query_row("SELECT count(*) FROM events WHERE decision='block'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(blocks, 4);
+    let leaked: i64 = conn
+        .query_row("SELECT count(*) FROM events WHERE params LIKE '%AKIA%' OR reason LIKE '%AKIA%'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(leaked, 0);
+}
+
+#[tokio::test]
+async fn invalid_policy_blocks_guarded_calls_but_not_others() {
+    let policy = tmp_file("e2e_bad_policy.toml");
+    std::fs::write(&policy, "blocked_secrets = [\"(\"]").unwrap();
+    let input = format!("{}{}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n", call_line(2, "read_file", json!({"path": "a"})));
+    let r = run_guard(&["--policy", policy.to_str().unwrap()], &[], &input).await;
+    assert_eq!(by_id(&r, 1)["result"]["pong"], json!(true));
+    assert_eq!(by_id(&r, 2)["error"]["code"], json!(-32001));
+}
+
+#[tokio::test]
+async fn allow_env_flag_forwards_only_named_vars() {
+    let r = run_guard(
+        &["--allow-env", "MCP_GUARD_TEST_PASS"],
+        &[("MCP_GUARD_TEST_PASS", "yes"), ("MCP_GUARD_TEST_DROP", "no")],
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"debug/env\"}\n",
+    )
+    .await;
+    let env = r[0]["result"].as_object().unwrap();
+    assert_eq!(env.get("MCP_GUARD_TEST_PASS"), Some(&json!("yes")));
+    assert!(!env.contains_key("MCP_GUARD_TEST_DROP"));
+}

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+use mcp_guard::audit;
 use mcp_guard::transport::{GuardPipeline, stdio::run_stdio};
 use tracing_subscriber::EnvFilter;
 
@@ -15,6 +18,15 @@ struct Cli {
 enum Commands {
     /// Proxy an MCP server over stdio
     Stdio {
+        /// TOML policy file (fail-closed: unusable file blocks guarded calls)
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// SQLite audit log path
+        #[arg(long)]
+        audit_db: Option<PathBuf>,
+        /// Extra env var to pass to the child (repeatable)
+        #[arg(long = "allow-env", value_name = "KEY")]
+        allow_env: Vec<String>,
         #[arg(required = true)]
         command: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -33,8 +45,36 @@ async fn main() {
 
     let cli = Cli::parse();
     let exit_code = match cli.command {
-        Commands::Stdio { command, args } => {
-            match run_stdio(&command, &args, GuardPipeline::new()).await {
+        Commands::Stdio {
+            policy,
+            audit_db,
+            allow_env,
+            command,
+            args,
+        } => {
+            let mut pipeline = GuardPipeline::new().with_allow_env(allow_env);
+            if let Some(p) = &policy {
+                pipeline = pipeline.with_policy_file(p);
+            }
+            let mut logger = None;
+            if let Some(path) = &audit_db {
+                match audit::open(path, pipeline.secrets()) {
+                    Ok((l, sink)) => {
+                        logger = Some(l);
+                        pipeline = pipeline.with_audit(sink);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "cannot open audit db");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let result = run_stdio(&command, &args, pipeline).await;
+            // pipeline (and its sink) is dropped by now: join flushes the queue
+            if let Some(l) = logger {
+                l.finish();
+            }
+            match result {
                 Ok(Some(code)) => code,
                 Ok(None) => 0,
                 Err(err) => {

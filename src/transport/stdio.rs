@@ -22,6 +22,9 @@ pub const ENV_ALLOWLIST: &[&str] = &[
     "HOME",
     "APPDATA",
     "LOCALAPPDATA",
+    "COMSPEC",
+    "PATHEXT",
+    "SystemDrive",
 ];
 
 #[derive(Debug)]
@@ -56,27 +59,28 @@ impl From<McpError> for TransportError {
     }
 }
 
-fn is_env_allowed(key: &std::ffi::OsStr) -> bool {
+fn is_env_allowed(key: &std::ffi::OsStr, extra: &[String]) -> bool {
     let Some(key_str) = key.to_str() else {
         return false;
     };
-    ENV_ALLOWLIST.iter().any(|allowed| {
+    let extra = extra.iter().map(String::as_str);
+    ENV_ALLOWLIST.iter().copied().chain(extra).any(|allowed| {
         #[cfg(windows)]
         {
             key_str.eq_ignore_ascii_case(allowed)
         }
         #[cfg(not(windows))]
         {
-            key_str == *allowed
+            key_str == allowed
         }
     })
 }
 
-pub fn build_sanitized_command(program: &str, args: &[String]) -> Command {
+pub fn build_sanitized_command(program: &str, args: &[String], extra_env: &[String]) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
     for (key, val) in std::env::vars_os() {
-        if is_env_allowed(&key) {
+        if is_env_allowed(&key, extra_env) {
             cmd.env(key, val);
         }
     }
@@ -108,7 +112,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut cmd = build_sanitized_command(program, args);
+    let mut cmd = build_sanitized_command(program, args, pipeline.allow_env());
     let mut child = cmd.spawn().map_err(TransportError::Spawn)?;
 
     let mut child_stdin = child
@@ -130,6 +134,10 @@ where
             match read_frame(&mut reader, MAX_FRAME_BYTES).await {
                 Ok(Some(line)) => match parse_frame(&line) {
                     Ok(messages) => {
+                        if let Some(resp) = pipeline.inspect_raw_client_frame(&line) {
+                            write_client_response(&client_out_c2s, resp).await?;
+                            continue;
+                        }
                         for msg in messages {
                             match pipeline.inspect_client_to_server(msg) {
                                 GuardAction::Forward(m) => {
