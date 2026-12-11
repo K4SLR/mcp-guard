@@ -2,3 +2,7 @@
 *.db
 *.db-wal
 *.db-shm
+audit.db
+audit.db-wal
+audit.db-shm
+policy.toml
