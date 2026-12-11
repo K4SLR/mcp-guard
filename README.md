@@ -68,9 +68,9 @@ variables with `--allow-env`.
 mcp-guard http --upstream http://127.0.0.1:9000/mcp [--listen 127.0.0.1:8787] [--policy policy.toml | --no-policy] [--audit-db audit.db]
 ```
 
-| Client sees | Upstream |
-|---|---|
-| `POST/GET/DELETE http://127.0.0.1:8787/mcp` | `--upstream` (Streamable HTTP) |
+| Client sees                                          | Upstream                                                                                                            |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `POST/GET/DELETE http://127.0.0.1:8787/mcp`        | `--upstream` (Streamable HTTP)                                                                                    |
 | `GET http://127.0.0.1:8787/sse`, `POST /message` | `--upstream` pointing at the server's SSE URL (legacy HTTP+SSE); the `endpoint` event is rewritten to the proxy |
 
 Point the client at the proxy instead of the server, for example `"url": "http://127.0.0.1:8787/mcp"`
@@ -102,3 +102,29 @@ Secrets are redacted before queueing and every text field is cut to 1024 bytes. 
 - Any backtick or `$(` in any string argument is blocked, so a tool writing Markdown with inline
   code will be refused under the default policy. Use `--policy` with your own rules or `--no-policy`
   for such servers.
+
+## Architecture
+
+```text
+MCP Client (Antigravity / Cursor / Claude Desktop)
+        │  JSON-RPC (stdio or Streamable HTTP/SSE)
+        ▼
+┌───────────────────────────────────────────────────┐
+│                    mcp-guard                      │
+│  1. Host/Origin & JSON Key Validation             │
+│  2. Fail-Closed Policy Engine (paths/cmd/secrets) │
+│  3. Per-Session Circuit Breaker                   │
+│  4. Bounded SQLite WAL Audit Logger (4096 queue)  │
+└───────────────────────────────────────────────────┘
+        │  Allowed requests only (isolated env)
+        ▼
+Upstream MCP Server (e.g., server-filesystem)
+```
+
+## Example Audit Log (`audit.db`)
+
+```text
+id=4  tool=list_directory  decision=allow  rule=None           reason=None
+id=5  tool=read_text_file  decision=block  rule=blocked_paths  code=-32001  reason='path "C:/Users/nut/Projects/mcp-guard/.env" is blocked'
+id=6  tool=read_text_file  decision=block  rule=blocked_paths  code=-32001  reason='path "C:/Users/nut/.ssh/id_rsa" is blocked'
+```
